@@ -72,3 +72,12 @@ def test_interrupted_files_are_safe_to_resume(tmp_path):
     (tmp_path / "y.npz.part").write_bytes(b"half a file")  # what a stopped run leaves behind
     assert sorted(p.name for p in tmp_path.glob("*.npz")) == ["x.npz"]
     assert np.load(tmp_path / "x.npz")["v"].tolist() == [0, 1, 2]
+
+
+def test_close_sequence():
+    from misroute.trajectories import close_sequence
+
+    assert close_sequence([5, 6, 2, 2, 2], eos_id=2) == ([5, 6, 2], True)  # padding after EOS dropped
+    assert close_sequence([5, 6, 7], eos_id=2) == ([5, 6, 7], False)  # ran out of tokens
+    assert close_sequence([5, 6, 7], eos_id=2, finished=True) == ([5, 6, 7, 2], True)  # backend stripped EOS
+    assert close_sequence([5, 2], eos_id=2, finished=True) == ([5, 2], True)

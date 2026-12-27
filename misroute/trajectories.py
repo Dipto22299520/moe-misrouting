@@ -7,6 +7,15 @@ tokens of that solution.
 Usage:
     python -m misroute.trajectories --out runs/traj.jsonl \
         --model allenai/OLMoE-1B-7B-0125-Instruct --target 100
+
+Two generation backends:
+    --backend hf     Hugging Face generate(). Works anywhere the measurement
+                     code works. --batch-problems sets how many problems are
+                     generated together; larger is faster but needs more GPU
+                     memory for the attention cache.
+    --backend vllm   vLLM, which keeps the GPU full by starting new sequences
+                     as others finish. Install vLLM in its own environment; it
+                     pins its own torch version.
 """
 
 from __future__ import annotations
@@ -88,27 +97,124 @@ def load_problems(dataset: str, level: str, split: str):
     return problems
 
 
+def close_sequence(ids: list[int], eos_id: int, finished: bool = False) -> tuple[list[int], bool]:
+    """Cut a generated sequence at its first end-of-sequence token.
+
+    Returns (ids ending in EOS, True) for a completed sequence and (ids, False)
+    for one that ran out of tokens. ``finished`` covers backends that report
+    completion but strip the EOS token from their output.
+    """
+    if eos_id in ids:
+        return ids[: ids.index(eos_id) + 1], True
+    if finished:
+        return ids + [eos_id], True
+    return ids, False
+
+
+class HFGenerator:
+    """Batched sampling with transformers' generate()."""
+
+    def __init__(self, args, tok):
+        import torch
+        from transformers import AutoModelForCausalLM
+
+        self.torch, self.tok, self.args = torch, tok, args
+        self.model = AutoModelForCausalLM.from_pretrained(args.model, dtype=getattr(torch, args.dtype))
+        self.model.to(args.device).eval()
+        self.pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        torch.manual_seed(args.seed)
+
+    def generate(self, prompts: list[list[int]]):
+        torch, args = self.torch, self.args
+        width = max(len(p) for p in prompts)
+        input_ids = torch.full((len(prompts), width), self.pad_id, dtype=torch.long)
+        mask = torch.zeros((len(prompts), width), dtype=torch.long)
+        for i, p in enumerate(prompts):  # left-pad so every prompt ends where generation starts
+            input_ids[i, width - len(p) :] = torch.tensor(p)
+            mask[i, width - len(p) :] = 1
+        with torch.no_grad():
+            gen = self.model.generate(
+                input_ids=input_ids.to(args.device),
+                attention_mask=mask.to(args.device),
+                do_sample=True,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                max_new_tokens=args.max_new_tokens,
+                num_return_sequences=args.samples,
+                pad_token_id=self.pad_id,
+            )
+        gen = gen[:, width:].reshape(len(prompts), args.samples, -1).tolist()
+        eos = self.tok.eos_token_id
+        return [(p, [close_sequence(ids, eos) for ids in rows]) for p, rows in zip(prompts, gen)]
+
+
+class VLLMGenerator:
+    """Sampling with vLLM's offline engine."""
+
+    def __init__(self, args, tok):
+        from vllm import LLM, SamplingParams
+
+        self.tok = tok
+        self.llm = LLM(model=args.model, dtype=args.dtype, seed=args.seed)
+        self.params = SamplingParams(
+            n=args.samples, temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_new_tokens
+        )
+        self.send_token_ids = True
+
+    def generate(self, prompts: list[list[int]]):
+        outs = None
+        if self.send_token_ids:
+            try:
+                outs = self.llm.generate([{"prompt_token_ids": p} for p in prompts], self.params)
+            except (TypeError, ValueError, KeyError) as err:
+                print(f"vLLM rejected pre-tokenised prompts ({err!r}); sending text instead", flush=True)
+                self.send_token_ids = False
+        if outs is None:
+            outs = self.llm.generate([self.tok.decode(p) for p in prompts], self.params)
+        eos = self.tok.eos_token_id
+        results = []
+        for p, out in zip(prompts, outs):
+            # Record the prompt exactly as the engine tokenised it, so the saved
+            # trajectory is the sequence the model actually saw.
+            used = list(getattr(out, "prompt_token_ids", None) or p)
+            samples = [
+                close_sequence(list(c.token_ids), eos, finished=c.finish_reason not in (None, "length"))
+                for c in out.outputs
+            ]
+            results.append((used, samples))
+        return results
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True, help="output .jsonl (appended to, so runs can be resumed)")
     ap.add_argument("--model", default="allenai/OLMoE-1B-7B-0125-Instruct")
+    ap.add_argument("--backend", default="hf", choices=["hf", "vllm"])
+    ap.add_argument(
+        "--batch-problems",
+        type=int,
+        default=None,
+        help="problems generated together (default: 4 for hf, 32 for vllm). With hf, memory grows with "
+        "batch-problems x samples x max-new-tokens; lower it if the GPU runs out of memory",
+    )
     ap.add_argument("--dataset", default="EleutherAI/hendrycks_math")
     ap.add_argument("--level", default="Level 5")
     ap.add_argument("--split", default="test")
-    ap.add_argument("--target", type=int, default=100, help="stop after this many verified trajectories")
+    ap.add_argument("--target", type=int, default=100, help="stop once at least this many verified trajectories exist")
     ap.add_argument("--samples", type=int, default=8, help="solutions sampled per problem")
     ap.add_argument("--temperature", type=float, default=0.6)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--max-new-tokens", type=int, default=1024)
     ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default="cuda", help="hf backend only")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
+    batch_problems = args.batch_problems or (32 if args.backend == "vllm" else 4)
 
     import random
+    import time
 
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,72 +226,61 @@ def main():
 
     problems = load_problems(args.dataset, args.level, args.split)
     random.Random(args.seed).shuffle(problems)
+    pending = [prob for prob in problems if prob["id"] not in tried]
+    n_done = len(done)
+    if n_done >= args.target:
+        print(f"already have {n_done} trajectories, nothing to do")
+        return
 
     tok = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=getattr(torch, args.dtype))
-    model.to(args.device).eval()
-    torch.manual_seed(args.seed)
+    generator = (VLLMGenerator if args.backend == "vllm" else HFGenerator)(args, tok)
 
-    n_done = len(done)
+    def prompt_ids(problem: str) -> list[int]:
+        messages = [{"role": "user", "content": INSTRUCTION + problem}]
+        enc = tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True)
+        return list(enc["input_ids"] if hasattr(enc, "keys") else enc)
+
     with open_for_append(out_path) as f_out, open_for_append(attempts_path) as f_att:
-        for prob in problems:
+        for start in range(0, len(pending), batch_problems):
             if n_done >= args.target:
                 break
-            if prob["id"] in tried:
-                continue
-            messages = [{"role": "user", "content": INSTRUCTION + prob["problem"]}]
-            prompt_ids = tok.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
-            if not torch.is_tensor(prompt_ids):  # newer versions return a BatchEncoding
-                prompt_ids = prompt_ids["input_ids"]
-            prompt_ids = prompt_ids.to(args.device)
-            with torch.no_grad():
-                gen = model.generate(
-                    prompt_ids,
-                    do_sample=True,
-                    temperature=args.temperature,
-                    top_p=args.top_p,
-                    max_new_tokens=args.max_new_tokens,
-                    num_return_sequences=args.samples,
-                    pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
-                )
-            n_prompt = prompt_ids.shape[1]
-            n_correct, kept = 0, None
-            for seq in gen[:, n_prompt:]:
-                ids = seq.tolist()
-                # Cut at the first end-of-sequence token; drop padding after it.
-                if tok.eos_token_id in ids:
-                    ids = ids[: ids.index(tok.eos_token_id) + 1]
-                    finished = True
-                else:
-                    finished = False
-                text = tok.decode(ids, skip_special_tokens=True)
-                if finished and is_correct(text, prob["solution"]):
-                    n_correct += 1
-                    if kept is None:
-                        kept = {"ids": ids, "text": text}
-            if kept is not None:
-                n_done += 1
-                f_out.write(
-                    json.dumps(
-                        {
-                            "id": prob["id"],
-                            "subject": prob["type"],
-                            "level": prob["level"],
-                            "problem": prob["problem"],
-                            "reference_answer": last_boxed(prob["solution"]),
-                            "response": kept["text"],
-                            "prompt_ids": prompt_ids[0].tolist(),
-                            "response_ids": kept["ids"],
-                            "samples": args.samples,
-                            "samples_correct": n_correct,
-                        }
+            batch = pending[start : start + batch_problems]
+            t0 = time.time()
+            results = generator.generate([prompt_ids(prob["problem"]) for prob in batch])
+            n_tokens = sum(len(ids) for _, samples in results for ids, _ in samples)
+            for prob, (used_prompt, samples) in zip(batch, results):
+                n_correct, kept = 0, None
+                for ids, finished in samples:
+                    text = tok.decode(ids, skip_special_tokens=True)
+                    if finished and is_correct(text, prob["solution"]):
+                        n_correct += 1
+                        if kept is None:
+                            kept = {"ids": ids, "text": text}
+                if kept is not None:
+                    n_done += 1
+                    f_out.write(
+                        json.dumps(
+                            {
+                                "id": prob["id"],
+                                "subject": prob["type"],
+                                "level": prob["level"],
+                                "problem": prob["problem"],
+                                "reference_answer": last_boxed(prob["solution"]),
+                                "response": kept["text"],
+                                "prompt_ids": used_prompt,
+                                "response_ids": kept["ids"],
+                                "samples": args.samples,
+                                "samples_correct": n_correct,
+                            }
+                        )
+                        + "\n"
                     )
-                    + "\n"
-                )
-                f_out.flush()
-            f_att.write(json.dumps({"id": prob["id"], "samples": args.samples, "correct": n_correct}) + "\n")
-            f_att.flush()
-            print(f"{prob['id']}: {n_correct}/{args.samples} correct | kept {n_done}/{args.target}", flush=True)
+                    f_out.flush()
+                f_att.write(json.dumps({"id": prob["id"], "samples": args.samples, "correct": n_correct}) + "\n")
+                f_att.flush()
+                print(f"{prob['id']}: {n_correct}/{args.samples} correct | kept {n_done}/{args.target}", flush=True)
+            dt = time.time() - t0
+            print(f"  batch of {len(batch)} problems: {dt:.0f}s, {n_tokens / max(dt, 1e-9):.0f} tokens/s", flush=True)
 
 
 if __name__ == "__main__":
