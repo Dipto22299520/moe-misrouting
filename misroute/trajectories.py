@@ -16,6 +16,8 @@ import json
 import re
 from pathlib import Path
 
+from .io import open_for_append, read_jsonl
+
 SUBJECTS = [
     "algebra",
     "counting_and_probability",
@@ -110,15 +112,11 @@ def main():
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    done = set()
-    if out_path.exists():
-        with open(out_path) as f:
-            done = {json.loads(line)["id"] for line in f if line.strip()}
+    done = {row["id"] for row in read_jsonl(out_path)}
     attempts_path = out_path.with_suffix(".attempts.jsonl")
-    tried = set()
-    if attempts_path.exists():
-        with open(attempts_path) as f:
-            tried = {json.loads(line)["id"] for line in f if line.strip()}
+    # A problem counts as tried once its attempt is logged; kept solutions are
+    # included in case the attempt log lost its last line.
+    tried = {row["id"] for row in read_jsonl(attempts_path)} | done
 
     problems = load_problems(args.dataset, args.level, args.split)
     random.Random(args.seed).shuffle(problems)
@@ -129,7 +127,7 @@ def main():
     torch.manual_seed(args.seed)
 
     n_done = len(done)
-    with open(out_path, "a") as f_out, open(attempts_path, "a") as f_att:
+    with open_for_append(out_path) as f_out, open_for_append(attempts_path) as f_att:
         for prob in problems:
             if n_done >= args.target:
                 break
@@ -165,8 +163,6 @@ def main():
                     n_correct += 1
                     if kept is None:
                         kept = {"ids": ids, "text": text}
-            f_att.write(json.dumps({"id": prob["id"], "samples": args.samples, "correct": n_correct}) + "\n")
-            f_att.flush()
             if kept is not None:
                 n_done += 1
                 f_out.write(
@@ -187,6 +183,8 @@ def main():
                     + "\n"
                 )
                 f_out.flush()
+            f_att.write(json.dumps({"id": prob["id"], "samples": args.samples, "correct": n_correct}) + "\n")
+            f_att.flush()
             print(f"{prob['id']}: {n_correct}/{args.samples} correct | kept {n_done}/{args.target}", flush=True)
 
 

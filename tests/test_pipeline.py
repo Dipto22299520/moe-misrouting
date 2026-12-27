@@ -2,6 +2,7 @@ import numpy as np
 import torch
 
 from misroute.analyze import load_runs, summarise
+from misroute.io import open_for_append, read_jsonl, save_npz_atomic
 from misroute.measure import measure_trajectory
 from misroute.routing import RouteController
 from misroute.trajectories import is_correct, last_boxed, normalize_answer
@@ -56,3 +57,18 @@ def test_rank_statistics_on_a_known_case():
     assert abs(fragile["top1"] - 2 / 3) < 1e-9 and abs(fragile["bottom1"] - 1 / 3) < 1e-9
     assert abs(fragile["chance_top1"] - 0.2) < 1e-9
     assert abs(fragile["gap"] - (0 + 0.35 + 0) / 3) < 1e-9
+
+
+def test_interrupted_files_are_safe_to_resume(tmp_path):
+    log = tmp_path / "traj.jsonl"
+    log.write_text('{"id": "a"}\n{"id": "b", "resp')  # second record cut off mid-write
+    assert [r["id"] for r in read_jsonl(log)] == ["a"]
+    with open_for_append(log) as f:
+        f.write('{"id": "c"}\n')
+    assert [r["id"] for r in read_jsonl(log)] == ["a", "c"]
+    assert read_jsonl(tmp_path / "missing.jsonl") == []
+
+    save_npz_atomic(tmp_path / "x.npz", v=np.arange(3))
+    (tmp_path / "y.npz.part").write_bytes(b"half a file")  # what a stopped run leaves behind
+    assert sorted(p.name for p in tmp_path.glob("*.npz")) == ["x.npz"]
+    assert np.load(tmp_path / "x.npz")["v"].tolist() == [0, 1, 2]

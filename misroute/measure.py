@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .io import read_jsonl, save_npz_atomic
 from .routing import RouteController, sample_alternatives
 
 
@@ -235,8 +236,7 @@ def main():
         json.dumps({**vars(args), "top_k": ctl.top_k, "num_experts": ctl.num_experts, "resolved_layers": layers}, indent=2)
     )
 
-    with open(args.trajectories) as f:
-        trajs = [json.loads(line) for line in f if line.strip()]
+    trajs = read_jsonl(args.trajectories)
     if args.max_trajectories:
         trajs = trajs[: args.max_trajectories]
 
@@ -261,7 +261,7 @@ def main():
             args.virtual_batch,
             dedup=not args.allow_duplicates,
         )
-        np.savez_compressed(path, **result)
+        save_npz_atomic(path, **result)
         print(
             f"[{n + 1}/{len(trajs)}] {traj['id']}: {len(result['sites'])} tokens x {len(layers)} layers "
             f"in {time.time() - t0:.0f}s | no-intervention check {result['selfcheck_max_abs_diff']:.4f} "
